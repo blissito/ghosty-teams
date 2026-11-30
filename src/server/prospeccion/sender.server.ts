@@ -96,7 +96,43 @@ function formatFrom(name: string, email: string): string {
   return n ? `${n} <${email}>` : email;
 }
 
-async function dkimOf(domain: string): Promise<{ status: DomainStatus; dns: { name: string; value: string }[]; error?: string }> {
+type DkimResult = { status: DomainStatus; dns: { name: string; value: string }[]; error?: string };
+
+/**
+ * Caché del estado del dominio en SES.
+ *
+ * ⚠️ `renderDraft` pide el remitente POR FILA: un envío de 62 eran 124 lecturas a SES a la vez,
+ * SES contestaba «Rate exceeded» y el dominio salía «sin verificar» — y entonces el correo
+ * cambiaba solo a noreply@ghosty.studio (30-nov-2026). Ahora: una lectura en vuelo por dominio,
+ * verificado se recuerda 10 min, lo demás 60 s, y si SES frena se usa lo último que se supo.
+ */
+const DKIM_TTL_OK = 10 * 60_000;
+const DKIM_TTL_OTHER = 60_000;
+const dkimCache = new Map<string, { at: number; r: DkimResult }>();
+const dkimInFlight = new Map<string, Promise<DkimResult>>();
+
+function dkimOf(domain: string): Promise<DkimResult> {
+  const hit = dkimCache.get(domain);
+  if (hit && Date.now() - hit.at < (hit.r.status === "verified" ? DKIM_TTL_OK : DKIM_TTL_OTHER)) return Promise.resolve(hit.r);
+  const pending = dkimInFlight.get(domain);
+  if (pending) return pending;
+  const p = (async () => {
+    let r = await dkimOfUncached(domain);
+    // Throttling: un reintento corto antes de rendirse.
+    if (r.status === "none" && r.error && /rate exceeded|throttl/i.test(r.error)) {
+      await new Promise((res) => setTimeout(res, 1200));
+      r = await dkimOfUncached(domain);
+    }
+    // Si la lectura falló pero ya se sabía el estado, gana lo último que se supo.
+    if (r.status === "none" && r.error && hit) return hit.r;
+    dkimCache.set(domain, { at: Date.now(), r });
+    return r;
+  })().finally(() => dkimInFlight.delete(domain));
+  dkimInFlight.set(domain, p);
+  return p;
+}
+
+async function dkimOfUncached(domain: string): Promise<DkimResult> {
   const c = ses();
   if (!c) return { status: "none", dns: [], error: "Correo no configurado en este servidor" };
   const toDns = (tokens: string[]) => tokens.map((t) => ({ name: `${t}._domainkey.${domain}`, value: `${t}.dkim.amazonses.com` }));
