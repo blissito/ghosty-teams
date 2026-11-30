@@ -184,7 +184,10 @@ export async function sendBatch(args: {
   }
 
   const byId = new Map(args.rows.map((r) => [r.id, r]));
-  const batch = args.redactados.slice(0, BATCH_MAX);
+  // El tope cuenta correos que de verdad salen (o se intentan), no filas: si se recortara la
+  // vista antes de filtrar, las filas ya enviadas o sin correo se comían el cupo y las de más
+  // abajo nunca salían (lista #38, 30-nov-2026: «Send 28» mandaba 0 sin error).
+  const batch = args.redactados;
   const otras = args.includeOtherCampaigns ? new Map() : await contactedElsewhere(args.listId);
   const { trackingOrigin } = await import("./track.server");
   const base = await trackingOrigin();
@@ -208,6 +211,9 @@ export async function sendBatch(args: {
 
     // Y entre campañas: el mismo correo en otra lista. El plan lo enseñó; aquí se cumple.
     if (!args.includeOtherCampaigns && otras.has(row.email.trim().toLowerCase())) { out.skippedRepeat++; continue; }
+
+    // Tope por tanda, contado sobre filas que sí se van a intentar.
+    if (out.sent + out.failed >= BATCH_MAX) break;
 
     // 3. Reservar. Si devuelve null, otro proceso ya la tomó o ya se mandó.
     const touchId = await reserveTouch({
