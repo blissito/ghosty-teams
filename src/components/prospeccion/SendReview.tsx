@@ -123,9 +123,10 @@ export function SendReview({
     setError(null);
     const { sendFn } = await import("../../server/prospeccion");
     const r = await sendFn({ data: { listId, f: filter, messageKey, subject: subject.trim(), includeOtherCampaigns: incluirOtras } })
-      .catch(() => ({ ok: false as const, error: t("El envío falló") }));
+      .catch((e: unknown) => ({ ok: false as const, error: `${t("El envío falló")}${e instanceof Error && e.message ? `: ${e.message}` : ""}` }));
     setSending(false);
-    if (!r.ok) { setError(("error" in r && r.error) || t("El envío falló")); return; }
+    // Si falla, el botón se DESARMA: quedaba en «¿Seguro? Enviar N ahora» y a un clic de reintentar a ciegas.
+    if (!r.ok) { setArmado(false); setError(("error" in r && r.error) || t("El envío falló")); return; }
     const s = r as { sent: number; skippedOptOut: number; failed: number };
     onSent(
       `✓ ${s.sent} ${s.sent === 1 ? "correo enviado" : "correos enviados"}` +

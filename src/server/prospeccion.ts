@@ -910,6 +910,21 @@ export const sendFn = createServerFn({ method: "POST" })
   .handler(async ({ data }) => {
     const me = await sessionUser();
     if (!me) return { ok: false as const, error: "sin sesión", sent: 0, skippedOptOut: 0, failed: 0 };
+    // ⚠️ Un throw aquí llegaba al navegador como «El envío falló» sin una línea en el journal.
+    // Ahora se registra y la pantalla dice el motivo real.
+    try {
+      return await sendHandler(me, data);
+    } catch (e) {
+      const msg = String(e instanceof Error ? e.message : e).slice(0, 300);
+      console.error(`[prospeccion] sendFn lista=${data.listId} falló:`, e);
+      return { ok: false as const, error: `El envío falló: ${msg}`, sent: 0, skippedOptOut: 0, failed: 0 };
+    }
+  });
+
+async function sendHandler(
+  me: NonNullable<Awaited<ReturnType<typeof sessionUser>>>,
+  data: { listId: number; f?: string; messageKey: string; subject: string; includeOtherCampaigns?: boolean },
+) {
     return scoped(data, async () => {
 
     // ⚠️ Mandar sale a terceros con tu dominio y tu marca, y no se deshace. Se comprueba
@@ -948,15 +963,27 @@ export const sendFn = createServerFn({ method: "POST" })
     // existe para evitar.
     const waPhonePrev = await getConfig("prospeccion_wa_phone");
     // ⚠️ Antes de redactar: se usaba dentro del map y se declaraba después (TDZ con «Mensaje base»).
-    const { getMessageBase, effectiveFrom } = await import("./prospeccion/sender.server");
+    const { getMessageBase, getSender, getReplyTo } = await import("./prospeccion/sender.server");
     const baseText = data.messageKey === "__base__" ? await getMessageBase() : "";
     // El remitente de ESTA campaña (sin él salía siempre el de casa aunque hubiera dominio propio).
-    const sender = await effectiveFrom();
+    const [own, replyTo] = await Promise.all([getSender(), getReplyTo()]);
+    // ⚠️ Si la campaña tiene remitente propio y no está verificado (o SES no contestó), NO se
+    // manda con el de casa: el prospecto recibiría un correo de otra marca. Se dice por qué.
+    if (own.email && own.status !== "verified") {
+      return {
+        ok: false as const,
+        error: own.error
+          ? `No pude confirmar con SES que ${own.domain} está verificado (${own.error}). No mandé nada; intenta en un minuto.`
+          : `${own.domain} todavía no está verificado en SES. No mandé nada para no salir desde ${own.effectiveFrom}.`,
+        sent: 0, skippedOptOut: 0, failed: 0,
+      };
+    }
+    const sender = { from: own.effectiveFrom, own: own.status === "verified", replyTo: replyTo || undefined };
     // Desde el primer envío la campaña es dueña de su configuración: cambiar la del espacio ya no la mueve.
     await (await import("./prospeccion/campaign-config.server")).freezeCampaign(Number(data.listId));
-    const redactados = (
-      await Promise.all(
-        rows.map(async (r) => {
+    // Redactar con poca concurrencia: 62 filas a la vez eran cientos de consultas simultáneas
+    // a la base y a SES, y el envío reventaba sin dejar rastro (30-nov-2026).
+    const redactar = async (r: (typeof rows)[number]) => {
           const crudo = data.messageKey === "__base__" ? baseText : r.data[data.messageKey]?.v?.trim();
           if (!crudo) return null;
           // Las variables ({negocio}, {sitio|su sitio}…) se llenan con ESTA fila, igual que en la vista previa.
@@ -971,9 +998,18 @@ export const sendFn = createServerFn({ method: "POST" })
             bySub: me.sub,
           });
           return { rowId: r.id, subject: asunto, html, text };
-        })
-      )
-    ).filter(Boolean) as { rowId: number; subject: string; html: string; text: string }[];
+    };
+    const hechos: ({ rowId: number; subject: string; html: string; text: string } | null)[] = new Array(rows.length).fill(null);
+    let cursor = 0;
+    await Promise.all(
+      Array.from({ length: Math.min(4, rows.length) }, async () => {
+        while (cursor < rows.length) {
+          const i = cursor++;
+          hechos[i] = await redactar(rows[i]);
+        }
+      })
+    );
+    const redactados = hechos.filter(Boolean) as { rowId: number; subject: string; html: string; text: string }[];
 
     // La campaña ES la llave de idempotencia: el mismo asunto sobre la misma fila el mismo
     // día no sale dos veces, aunque se apriete el botón dos veces.
@@ -998,7 +1034,7 @@ export const sendFn = createServerFn({ method: "POST" })
     });
     return { ok: true as const, error: null, ...r };
     });
-  });
+}
 
 
 /**
