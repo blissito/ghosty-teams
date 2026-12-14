@@ -179,14 +179,68 @@ export function armFactorySchedules(ns: string): void {
   void sweep();
 }
 
-async function sweep(): Promise<void> {
-  for (const ns of Array.from(tenants)) {
-    try {
-      await withNamespace(ns, () => sweepTenant(ns));
-    } catch {
-      /* un tenant caído no deja sin tareas a los demás */
+// Tenants que se barren a la vez. `withNamespace` usa AsyncLocalStorage: cada tenant lleva su
+// propio contexto async, así que correrlos en paralelo no cruza namespaces.
+const SWEEP_CONCURRENCY = 4;
+// Un barrido más largo que esto se acerca al siguiente tick (30 s): se avisa con el más lento.
+const SLOW_SWEEP_MS = 25_000;
+
+/**
+ * Corre `fn` sobre `items` con a lo más `limit` a la vez. Un error de `fn` no detiene a los
+ * demás: cada resultado regresa como `{ ok, ms }` en el orden de `items`.
+ */
+export async function runLimited<T>(
+  items: T[],
+  limit: number,
+  fn: (item: T) => Promise<unknown>,
+): Promise<{ item: T; ok: boolean; ms: number }[]> {
+  const out: { item: T; ok: boolean; ms: number }[] = new Array(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const i = next++;
+      const t0 = Date.now();
+      let ok = true;
+      try {
+        await fn(items[i]);
+      } catch {
+        ok = false;
+      }
+      out[i] = { item: items[i], ok, ms: Date.now() - t0 };
     }
+  };
+  await Promise.all(Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, worker));
+  return out;
+}
+
+// Candado del tick: si el barrido anterior sigue corriendo, el tick nuevo se salta (sin esto los
+// barridos lentos se apilaban uno encima de otro).
+let running = false;
+
+/** `runTenant` sólo se cambia en pruebas; regresa false si el tick se saltó por traslape. */
+export async function sweep(
+  runTenant: (ns: string) => Promise<unknown> = (ns) => withNamespace(ns, () => sweepTenant(ns)),
+): Promise<boolean> {
+  if (running) return false;
+  running = true;
+  const t0 = Date.now();
+  try {
+    // un tenant caído no deja sin tareas a los demás: runLimited atrapa cada error por separado
+    const res = await runLimited(Array.from(tenants), SWEEP_CONCURRENCY, runTenant);
+    const total = Date.now() - t0;
+    if (total > SLOW_SWEEP_MS) {
+      const slowest = res.reduce((a, b) => (b.ms > a.ms ? b : a), res[0]);
+      console.warn(`[factory] barrido lento: ${total} ms, ${res.length} tenants; el más lento ${slowest?.item} (${slowest?.ms} ms)`);
+    }
+    return true;
+  } finally {
+    running = false;
   }
+}
+
+/** Sólo para pruebas: registra un tenant sin armar el timer. */
+export function addSweepTenantForTest(ns: string): void {
+  tenants.add(ns);
 }
 
 export async function sweepTenant(ns: string): Promise<void> {
