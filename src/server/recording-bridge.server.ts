@@ -12,8 +12,12 @@
 //     por imagen nueva, o porque el janitor la recicló a las 72 h dormida— dejaba a Teams
 //     apuntando a una caja que ya no existe. Studio la descubre cada vez y la despierta.
 
-/** Cuál de las dos cajas. `event` = webinar; `huddle` = las llamadas rápidas. */
-export type RecordingBox = "event" | "huddle";
+/**
+ * Cuál caja. `event` = webinar; `huddle` = las llamadas rápidas de siempre; `{ salas }` = la célula de
+ * llamadas (13-dic-2026): gs levanta una grabadora por sala. `salas: null` = no se sabe la sala (recoger un
+ * transcript después): gs la busca por el archivo.
+ */
+export type RecordingBox = "event" | "huddle" | { salas: string | null };
 
 /**
  * Una operación de grabación contra la caja que toque.
@@ -29,7 +33,11 @@ export async function askStudio(
   const base = await nativeRuntimeBase();
   if (!base) throw new Error("No hay runtime nativo al que pedirle la grabación");
   const { currentNamespace } = await import("./tenant.server");
-  const body = JSON.stringify({ ...payload, box });
+  const body = JSON.stringify(
+    typeof box === "object"
+      ? { ...payload, box: "salas", tenant: "teams", ...(box.salas ? { room: box.salas } : {}) }
+      : { ...payload, box }
+  );
   const r = await fetch(`${base}/api/v2/event-recording`, {
     method: "POST",
     headers: partnerHeaders(body, await currentNamespace()),
@@ -65,4 +73,31 @@ export async function uploadTranscript(file: string, box: RecordingBox = "event"
   }
   await askStudio({ action: "delete", file: txt }, box).catch(() => {});
   return keyTexto;
+}
+
+/** ¿Este espacio ya hace sus llamadas en la célula de llamadas? Switch por espacio en `gc_config`. */
+export async function callsOnSalas(): Promise<boolean> {
+  const { getConfig } = await import("../config.server");
+  return (await getConfig("calls_backend").catch(() => null)) === "salas";
+}
+
+/**
+ * Llamadas sobre salas, vía gs (`/api/v2/calls`). Teams no guarda llaves de salas ni del SFU.
+ * `ns` explícito: el reaper corre fuera de todo request.
+ */
+export async function askCalls(payload: Record<string, unknown>, ns?: string): Promise<Record<string, unknown>> {
+  const { nativeRuntimeBase, partnerHeaders } = await import("./ghosty-runtime.server");
+  const base = await nativeRuntimeBase();
+  if (!base) throw new Error("No hay runtime nativo para las llamadas");
+  const { currentNamespace } = await import("./tenant.server");
+  const body = JSON.stringify(payload);
+  const r = await fetch(`${base}/api/v2/calls`, {
+    method: "POST",
+    headers: partnerHeaders(body, ns ?? (await currentNamespace())),
+    body,
+    signal: AbortSignal.timeout(20_000),
+  });
+  const json = (await r.json().catch(() => ({}))) as Record<string, unknown>;
+  if (!r.ok) throw new Error(String(json.error ?? `studio ${r.status}`));
+  return json;
 }

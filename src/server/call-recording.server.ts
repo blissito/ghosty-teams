@@ -12,7 +12,7 @@
 // completo son ~10.3 GB; sin pedirlo se queda en ~7.5. Una llamada de trabajo se ve una
 // vez, entera y desde un enlace: no paga el precio de un webinar.
 
-import { askStudio, uploadTranscript } from "./recording-bridge.server";
+import { askStudio, uploadTranscript, type RecordingBox } from "./recording-bridge.server";
 
 /** Qué se estaba grabando. En un room coincide con el canal; en un DM es el dmId. */
 export type CallScope = { scope: "room" | "dm"; scopeId: number; channelId: number };
@@ -23,8 +23,8 @@ export type CallScope = { scope: "room" | "dm"; scopeId: number; channelId: numb
  * El `title` viaja porque el recorder entra a la sala como un participante más y la pantalla
  * lo pinta: sin él, la grabación abre con una sala sin nombre.
  */
-export async function startCallRecording(roomName: string, title = "") {
-  return await askStudio({ action: "start", room: roomName, live: false, title }, "huddle");
+export async function startCallRecording(roomName: string, title = "", salas = false) {
+  return await askStudio({ action: "start", room: roomName, live: false, title }, salas ? { salas: roomName } : "huddle");
 }
 
 /**
@@ -40,9 +40,11 @@ export async function startCallRecording(roomName: string, title = "") {
  *  - **El MP4 sólo se borra si el transcript ya está.** Whisper transcribe DESDE ese archivo:
  *    borrarlo antes deja la grabación muda para siempre.
  */
-export async function stopCallRecording() {
+export async function stopCallRecording(salasRoom: string | null = null) {
+  // Con salas, todo va a la grabadora de esa sala; sin, a la caja huddle de siempre.
+  const box: RecordingBox = salasRoom ? { salas: salasRoom } : "huddle";
   // Sin `hlsPrefix` la caja no transcodifica. Ver la nota de la cabecera.
-  const parada = await askStudio({ action: "stop" }, "huddle");
+  const parada = await askStudio({ action: "stop" }, box);
   const file = String(parada.file ?? "");
   if (!file) throw new Error("No había ninguna grabación en curso");
 
@@ -50,7 +52,7 @@ export async function stopCallRecording() {
   const key = keyFor(file);
   await askStudio(
     { action: "upload", file, putUrl: presignPut(key, 3600), contentType: "video/mp4" },
-    "huddle"
+    box
   );
 
   // La portada: un fotograma que saca la caja al parar. Pesa unos 30 KB y es lo que
@@ -61,13 +63,13 @@ export async function stopCallRecording() {
     const k = keyFor(portada);
     const subida = await askStudio(
       { action: "upload", file: portada, putUrl: presignPut(k, 3600), contentType: "image/webp" },
-      "huddle"
+      box
     ).then(() => true).catch(() => false); // sin portada se sigue: no vale romper el guardado
     if (subida) keyPortada = k;
   }
 
-  const keyTexto = await uploadTranscript(file, "huddle");
-  if (keyTexto) await askStudio({ action: "delete", file }, "huddle").catch(() => {});
+  const keyTexto = await uploadTranscript(file, box);
+  if (keyTexto) await askStudio({ action: "delete", file }, box).catch(() => {});
 
   return {
     file,

@@ -21,7 +21,7 @@
 
 // El transporte vive en `recording-bridge.server.ts`: lo comparten esta caja y la de las
 // llamadas rápidas, que graban con el mismo protocolo. Aquí se fija el destino UNA vez.
-import { askStudio, uploadTranscript } from "../recording-bridge.server";
+import { askStudio, callsOnSalas, uploadTranscript, type RecordingBox } from "../recording-bridge.server";
 
 /** Todo lo de este archivo va contra la caja de EVENTOS. */
 const pedirAStudio = (payload: Record<string, unknown>) => askStudio(payload, "event");
@@ -56,6 +56,7 @@ export async function recogerTranscript(channelId: number): Promise<number> {
     [channelId]
   ).catch(() => []);
   let hechos = 0;
+  const onSalas = pendientes.length ? await callsOnSalas() : false;
   for (const fila of pendientes) {
     const file = String(fila.box_file ?? "");
     if (!/^[\w.-]+\.mp4$/.test(file)) continue; // filas viejas, sin el nombre guardado
@@ -63,7 +64,8 @@ export async function recogerTranscript(channelId: number): Promise<number> {
     // webinar y las de las llamadas rápidas, y son dos cajas distintas: preguntarle a la de
     // eventos por un archivo que está en la de llamadas devuelve `not_found` para siempre,
     // así que la fila se quedaría en "Transcribiendo…" eternamente sin un solo error.
-    const box = fila.scope === "call" ? ("huddle" as const) : ("event" as const);
+    // Con el espacio en la célula de llamadas (salas), gs busca la grabadora por el archivo.
+    const box: RecordingBox = fila.scope === "call" ? (onSalas ? { salas: null } : "huddle") : "event";
     const ask = (payload: Record<string, unknown>) => askStudio(payload, box);
     const estado = await ask({ action: "transcript-status", file }).catch(() => null);
     if (!estado) continue;

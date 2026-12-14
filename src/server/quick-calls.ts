@@ -77,7 +77,14 @@ function mintToken(cfg: CallConfig, room: string, identity: string, name: string
 
 // Roster VIVO del SFU (nombres de display; livekit-svc /participants devuelve `name`).
 // null = SFU inalcanzable (distinto de [] = vacío confirmado).
-async function participantNames(cfg: CallConfig, room: string): Promise<string[] | null> {
+async function participantNames(cfg: CallConfig, room: string, salas = false, ns?: string): Promise<string[] | null> {
+  // Célula de llamadas: la presencia la da el SFU de salas, vía gs (sin el grabador oculto).
+  if (salas) {
+    const { askCalls } = await import("./recording-bridge.server");
+    const j = await askCalls({ action: "participants", room }, ns).catch(() => null);
+    const list = j?.participants as { name?: string; identity?: string }[] | null | undefined;
+    return Array.isArray(list) ? list.map((p) => p.name || p.identity || "") : null;
+  }
   try {
     const ac = new AbortController();
     const to = setTimeout(() => ac.abort(), 4000);
@@ -93,8 +100,8 @@ async function participantNames(cfg: CallConfig, room: string): Promise<string[]
   }
 }
 
-async function participantCount(cfg: CallConfig, room: string): Promise<number> {
-  const names = await participantNames(cfg, room);
+async function participantCount(cfg: CallConfig, room: string, salas = false): Promise<number> {
+  const names = await participantNames(cfg, room, salas);
   return names === null ? -1 : names.length;
 }
 
@@ -123,6 +130,8 @@ type ActiveCall = {
   /** Quién puso a grabar y desde cuándo. Sólo en memoria: si el proceso se reinicia, la
    *  caja sigue grabando y `watchOrphanRecording` la para sola a los 3 min de sala vacía. */
   recording?: { bySub: string; byName: string; startedAt: number };
+  /** La llamada vive en la célula de llamadas (salas) y no en la caja huddle. Se fija al crearla. */
+  salas?: boolean;
 };
 const active = new Map<string, ActiveCall>(); // key: `${ns}::${scope}::${id}`
 const keyOf = (ns: string, scope: "room" | "dm", id: number) => `${ns}::${scope}::${id}`;
@@ -144,7 +153,10 @@ function ensureReaper(): void {
       // al SFU (mint token → connect async); sin esto la mataríamos antes de que entre.
       if (Date.now() - c.startedAt < 15000) continue;
       try {
-        const names = await participantNames(cfg, c.room);
+        // En salas, preguntar a gs lee `gc_config` (URL del runtime): atado al espacio de la llamada.
+        const names = c.salas
+          ? await withNamespace(c.ns, () => participantNames(cfg, c.room, true, c.ns))
+          : await participantNames(cfg, c.room);
         // ⚠️ `withNamespace` obligatorio: esto corre en un setInterval, FUERA de todo
         // request, y `endCall` escribe en la DB (`setMessageBody`). Sin atarlo,
         // `currentNamespace()` no tiene host que mirar y cae a `SQLD_NAMESPACE` — un
@@ -201,15 +213,18 @@ async function endCall(
 ): Promise<void> {
   active.delete(k);
   fanout({ t: "quickcall:ended", scope: c.scope, scopeId: c.scopeId, callId: c.callId });
+  // En salas se cierra la sala del SFU (saca a quien quedó colgado), después de parar la grabación de abajo.
+  const closeSalas = () =>
+    c.salas ? import("./recording-bridge.server").then((m) => m.askCalls({ action: "close", room: c.room }, c.ns)).catch(() => {}) : undefined;
   // Grabación huérfana: la llamada se cierra con el REC andando (el último se fue sin
   // pararla, o cerró la pestaña). Se para, se guarda y se anuncia a nombre de quien la
   // inició. Sin esperar: subir el MP4 tarda y esto corre también desde el reaper.
   if (c.recording) {
     const rec = c.recording;
-    void finalizeRecording(db, c, { sub: rec.bySub, name: rec.byName, avatar: c.host.sub === rec.bySub ? c.host.avatar : "" }).catch(
-      (e) => console.error("[call-rec] grabación huérfana:", e)
-    );
-  }
+    void finalizeRecording(db, c, { sub: rec.bySub, name: rec.byName, avatar: c.host.sub === rec.bySub ? c.host.avatar : "" })
+      .catch((e) => console.error("[call-rec] grabación huérfana:", e))
+      .finally(closeSalas);
+  } else void closeSalas();
   // Retira el "te llaman" del sistema: sin esto queda una notificación muerta que al
   // tocarla no lleva a ninguna llamada (requireInteraction = persiste hasta cerrarla).
   if (c.pushed.length) {
@@ -241,6 +256,7 @@ async function resolveTarget(target: Target) {
   const { currentNamespace } = await import("./tenant.server");
   const ns = await currentNamespace();
   const person: Person = { sub: me.sub, name: me.name, avatar: me.avatar };
+  const salas = await (await import("./recording-bridge.server")).callsOnSalas();
 
   if (target.scope === "room") {
     const ch = await db.getChannel(target.slug);
@@ -260,7 +276,7 @@ async function resolveTarget(target: Target) {
       ? (await import("../users.server")).listUsers().then((us) => us.map((u) => u.sub))
       : Promise.resolve(ringSubs);
     return {
-      me: person, cfg, ns, db, bus,
+      me: person, cfg, ns, db, bus, salas,
       scope: "room" as const,
       scopeId: ch.id,
       slug: ch.slug,
@@ -279,7 +295,7 @@ async function resolveTarget(target: Target) {
   const members = await db.getDmMembers(target.dmId);
   const room = callRoom(cfg, ns, "dm", target.dmId);
   return {
-    me: person, cfg, ns, db, bus,
+    me: person, cfg, ns, db, bus, salas,
     scope: "dm" as const,
     scopeId: target.dmId,
     slug: undefined as string | undefined,
@@ -324,6 +340,12 @@ async function despertarSfu(cfg: CallConfig): Promise<void> {
 }
 
 async function conn(t: Awaited<ReturnType<typeof resolveTarget>>) {
+  if (t.salas) {
+    // El SFU de salas no duerme por WebSocket: gs firma el token con la llave del inquilino `teams`.
+    const { askCalls } = await import("./recording-bridge.server");
+    const m = await askCalls({ action: "media", room: t.room, identity: t.me.sub, name: t.me.name, metadata: { avatar: t.me.avatar || "" } });
+    return { token: String(m.token), wss: String(m.url), room: t.room, name: t.me.name };
+  }
   await despertarSfu(t.cfg);
   return {
     token: mintToken(t.cfg, t.room, t.me.sub, t.me.name, undefined, JSON.stringify({ avatar: t.me.avatar || "" })),
@@ -356,6 +378,7 @@ export const startCallFn = createServerFn({ method: "POST" })
         ns: t.ns,
         fanout: t.fanout,
         pushed: [],
+        salas: t.salas,
       };
       const scopeArg = t.scope === "room" ? { channelId: t.scopeId } : { dmId: t.scopeId };
       const { id } = await t.db.createCallStatus(scopeArg, t.me.name, t.me.avatar, cardBody(c, false));
@@ -443,7 +466,7 @@ export const leaveCallFn = createServerFn({ method: "POST" })
     // dentro → antes eso mataba la call, y al volver se recreaba SIN los que seguían (card
     // "1 persona" sin ti). Verdad = roster del SFU, quitando UNA instancia de mi propio
     // nombre (el disconnect del que sale tarda en reflejarse).
-    const names = await participantNames(t.cfg, t.room);
+    const names = await participantNames(t.cfg, t.room, t.salas);
     if (names !== null) {
       const rest = [...names];
       const mine = rest.indexOf(t.me.name);
@@ -460,7 +483,7 @@ export const leaveCallFn = createServerFn({ method: "POST" })
       return { ok: true as const, ended: true };
     }
     for (let i = 0; i < 5; i++) {
-      const n = await participantCount(t.cfg, t.room);
+      const n = await participantCount(t.cfg, t.room, t.salas);
       if (n === 0) {
         await endCall(t.db, t.fanout, c, k);
         return { ok: true as const, ended: true };
@@ -478,7 +501,7 @@ export const getActiveCallFn = createServerFn({ method: "GET" })
     const k = keyOf(t.ns, t.scope, t.scopeId);
     const c = active.get(k);
     if (!c) return null;
-    const n = await participantCount(t.cfg, t.room);
+    const n = await participantCount(t.cfg, t.room, t.salas);
     if (n === 0) {
       await endCall(t.db, t.fanout, c, k);
       return null;
@@ -530,7 +553,7 @@ export const startCallRecordingFn = createServerFn({ method: "POST" })
     // en una sala VACÍA de otra caja: el turno saldría en verde, el testigo rojo se
     // encendería, y al parar entregaríamos un MP4 de dos horas de nada. Es exactamente el
     // fallo mudo que hay que negarse a cometer, así que se comprueba y se dice.
-    if (!configPointsAtRecordingBox()) {
+    if (!c.salas && !configPointsAtRecordingBox()) {
       return {
         ok: false as const,
         error: "Grabación no disponible: esta instancia apunta a otra caja de llamadas (HUDDLE_CONTROL_URL)",
@@ -539,7 +562,7 @@ export const startCallRecordingFn = createServerFn({ method: "POST" })
 
     const { startCallRecording } = await import("./call-recording.server");
     try {
-      await startCallRecording(c.room, c.label);
+      await startCallRecording(c.room, c.label, !!c.salas);
     } catch (e) {
       // El motivo, tal cual. Un "no pude grabar" a secas manda a mirar la cámara cuando el
       // problema es que la caja no tiene disco o está despertando.
@@ -575,7 +598,7 @@ async function finalizeRecording(
 
   let r: Awaited<ReturnType<typeof stopCallRecording>>;
   try {
-    r = await stopCallRecording();
+    r = await stopCallRecording(c.salas ? c.room : null);
   } catch (e) {
     console.error("[call-rec] no pude detener:", e);
     return null;
