@@ -81,6 +81,15 @@ export async function destLimitedUse(
   return (await resolvedAgents()).every((a) => agentLimitedUse(a, byId));
 }
 
+/** ¿Pueden TODOS los agentes del espacio recibir datos de Google? Lo mismo que `destLimitedUse` en una
+ *  sala, para quien arma el contexto del turno y no tiene el agente a la mano. Falla cerrado. */
+export async function roomLimitedUse(): Promise<boolean> {
+  const byId = await limitedUseById();
+  if (!byId) return false;
+  const { resolvedAgents } = await import("../agents.server");
+  return (await resolvedAgents()).every((a) => agentLimitedUse(a, byId));
+}
+
 /** Los agentes del espacio que apagan Google en las salas, para enseñarlo en Ajustes. */
 export async function agentsBlockingGoogle(): Promise<{ handle: string; name: string }[] | null> {
   const byId = await limitedUseById();
@@ -92,6 +101,10 @@ export async function agentsBlockingGoogle(): Promise<{ handle: string; name: st
 /** El motivo, para el agente (que se lo dice a la persona). Mismo texto que en gs. */
 export const LIMITED_USE_SHARED_DENIED =
   "Drive, Calendar, Gmail y Contactos de Google no se pueden usar aquí: en este espacio hay agentes con modelos que no son de Uso Limitado (DeepSeek, Gemini u otros) que también leen esta conversación, y Google no permite que sus datos les lleguen. Funciona en un DM con un agente Claude u OpenAI, o en un espacio donde todos los agentes lo sean.";
+
+/** Lo mismo para Google Ads (@ads). La pantalla /ads no pasa por un modelo y sigue igual. */
+export const LIMITED_USE_ADS_DENIED =
+  "Las campañas de Google Ads no se pueden leer ni preparar aquí: en este espacio hay agentes con modelos que no son de Uso Limitado (DeepSeek, Gemini u otros) que también leen esta conversación, y Google no permite que sus datos les lleguen. Las campañas de Google se ven y se manejan en Ghosty Ads (/ads); @ads vuelve a leerlas cuando todos los agentes del espacio usen Claude u OpenAI.";
 
 /** La clave de la conversación del destino: el DM, o la sala con su hilo. `null` = sin conversación. */
 export function convKeyOf(dest: ToolDest | null | undefined): string | null {

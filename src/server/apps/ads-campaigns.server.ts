@@ -197,7 +197,10 @@ export const adsCampaignFence = (campaignId: number) => "```gt-ads-campaign\n" +
 
 /** En el hilo de la campaña; si no tiene hilo (importada), top-level en su room. */
 async function postInThread(c: Campaign, body: string) {
-  return postAsAds(c.channelId, c.rootMsgId, body);
+  const id = await postAsAds(c.channelId, c.rootMsgId, body);
+  // Los de una campaña de Google pueden citar lo que contestó Google: se etiquetan como sus datos.
+  if (id && c.platform === "google") await (await import("../../db.server")).setMessageGoogleData(id).catch(() => {});
+  return id;
 }
 
 /** La tarjeta viva (`gt-ads-campaign`), UNA vez por campaña. Nunca lanza. */

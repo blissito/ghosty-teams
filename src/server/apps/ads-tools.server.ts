@@ -12,14 +12,39 @@ import type { ToolDest } from "../connectors/tool-token.server";
 import { isInstalled } from "./installed.server";
 import { ADS_HANDLE } from "./ads-campaigns.server";
 import { CTA_TYPES } from "./ads-proposal";
+import { LIMITED_USE_ADS_DENIED, convKeyOf, roomLimitedUse } from "../limited-use.server";
 
 /** ¿Este turno es de @ads? Sin handle (p.ej. un cliente MCP) también se ofrecen. */
 const isAdsTurn = (dest: ToolDest | null) => !dest?.handle || dest.handle === ADS_HANDLE;
 
-export async function adsTools(_sub: string, dest: ToolDest | null): Promise<ConnectorTool[]> {
+/**
+ * `lu` = Uso Limitado del destino (claim firmado del turno). Sin él, nada de Google Ads llega al modelo:
+ * es la misma regla que Drive y Calendar (`limited-use.server.ts`). Omitirlo cierra, no abre.
+ */
+export async function adsTools(_sub: string, dest: ToolDest | null, lu = false): Promise<ConnectorTool[]> {
   if (!isAdsTurn(dest)) return [];
   if (!(await isInstalled("ads").catch(() => false))) return [];
-  return tools(dest).map(guarded);
+  return tools(dest, lu).map((t) => googleGuarded(t, dest, lu)).map(guarded);
+}
+
+/** Entraron datos de Google Ads a esta conversación: lo que salga de ella se etiqueta. Si no se puede
+ *  anotar, lanza: más vale que la tool falle a que la respuesta quede sin etiqueta. */
+async function markGoogle(dest: ToolDest | null): Promise<void> {
+  const key = convKeyOf(dest);
+  if (key) await (await import("../../db.server")).markGoogleConversation(key);
+}
+
+/** Las `ads_google_*`: negadas sin Uso Limitado; con él, la conversación queda marcada. */
+function googleGuarded(t: ConnectorTool, dest: ToolDest | null, lu: boolean): ConnectorTool {
+  if (!t.name.startsWith("ads_google_")) return t;
+  return {
+    ...t,
+    handler: async (sub, args) => {
+      if (!lu) return { ok: false, error: LIMITED_USE_ADS_DENIED };
+      await markGoogle(dest);
+      return t.handler(sub, args);
+    },
+  };
 }
 
 /** Ninguna tool de ads puede quedarse colgada: a los 28 s devuelve error (y el journal lo dice). */
@@ -180,7 +205,7 @@ const TARGETING_SCHEMA = {
   },
 };
 
-function tools(dest: ToolDest | null): ConnectorTool[] {
+function tools(dest: ToolDest | null, lu: boolean): ConnectorTool[] {
   return [
     {
       name: "ads_account_info",
@@ -193,12 +218,13 @@ function tools(dest: ToolDest | null): ConnectorTool[] {
         const [st, g] = await Promise.all([metaStatus(), googleStatus()]);
         const cs = await roomCampaigns(dest);
         const gLinked = g.link?.status === "linked";
+        if (gLinked && lu) await markGoogle(dest);
         return {
           connected: st.connected,
           adAccount: st.adAccount,
           page: st.page,
           ...(st.error ? { error: st.error } : {}),
-          google: gLinked ? { linked: true, account: g.link!.name, customerId: g.link!.customerId, currency: g.link!.currency } : { linked: false, hint: GOOGLE_LINK_HINT },
+          google: gLinked && !lu ? { linked: true, hint: LIMITED_USE_ADS_DENIED } : gLinked ? { linked: true, account: g.link!.name, customerId: g.link!.customerId, currency: g.link!.currency } : { linked: false, hint: GOOGLE_LINK_HINT },
           campaignsInRoom: cs.length,
           ...(st.connected ? {} : { hint: "Meta no está conectado: el dueño lo conecta en Ajustes → Apps → Ghosty Ads." }),
         };
@@ -528,7 +554,9 @@ function tools(dest: ToolDest | null): ConnectorTool[] {
         if ("error" in target) return { ok: false, error: target.error };
         const c = target.campaign;
         if (!c) return { ok: false, error: "este room no tiene campañas; propón una con ads_proposal_submit" };
+        if (c.platform === "google" && !lu) return { ok: false, error: LIMITED_USE_ADS_DENIED };
         if (c.platform === "google" && c.google) {
+          await markGoogle(dest);
           const gv = await C.listGoogleVersions(c.id);
           const { policy, ...proposal } = c.google;
           return {
@@ -583,7 +611,7 @@ function tools(dest: ToolDest | null): ConnectorTool[] {
             dailyBudget: c.proposal.dailyBudget ?? null,
             endTime: c.proposal.endTime || null,
             imported: c.imported,
-            error: c.error,
+            error: c.platform === "google" && !lu ? null : c.error,
           })),
         };
       },
@@ -602,7 +630,7 @@ function tools(dest: ToolDest | null): ConnectorTool[] {
         if (n > 0 && !pick.length) return { ok: false, error: `no hay campaña #${n} en este room` };
         const live = pick.filter((c) => inMeta(c.status, c.platform));
         const googleOnes = pick.filter((c) => c.platform === "google" && c.googleCampaignId).map((c) => ({ id: c.id, googleCampaignId: c.googleCampaignId }));
-        const googleNote = googleOnes.length ? { google: googleOnes, googleNote: "Las de Google se miden con ads_google_insights y su googleCampaignId." } : {};
+        const googleNote = googleOnes.length && !lu ? { googleNote: LIMITED_USE_ADS_DENIED } : googleOnes.length ? { google: googleOnes, googleNote: "Las de Google se miden con ads_google_insights y su googleCampaignId." } : {};
         if (!live.length) return { items: [], note: "Ninguna campaña de este room existe todavía en Meta.", ...googleNote };
         const C = await import("./ads-campaigns.server");
         const { byId, error } = await C.funnels(live);
@@ -820,9 +848,14 @@ export async function adsContext(dest: ToolDest | null, toolChannel: ToolChannel
     if (c) {
       const { adsStatusLabel } = await import("./ads-flow");
       parts.push(
-        `Campaña de ESTE hilo: #${c.id} «${c.title}» (${c.platform === "google" ? "Google Ads, Búsqueda" : "Meta"}), ${adsStatusLabel(c.status, c.platform).toLowerCase()}${c.error ? ` (error: ${c.error})` : ""}.`,
+        `Campaña de ESTE hilo: #${c.id} «${c.title}» (${c.platform === "google" ? "Google Ads, Búsqueda" : "Meta"}), ${adsStatusLabel(c.status, c.platform).toLowerCase()}${c.error && c.platform !== "google" ? ` (error: ${c.error})` : ""}.`,
       );
-      if (c.platform === "google") {
+      // La propuesta trae volúmenes y zonas de Google: sólo entra si todos los que leen la sala pueden.
+      const googleOk = c.platform === "google" && (await roomLimitedUse().catch(() => false));
+      if (c.platform === "google" && !googleOk) {
+        parts.push(LIMITED_USE_ADS_DENIED);
+      } else if (c.platform === "google") {
+        await markGoogle(dest);
         if (c.status === "proposal" && c.google) {
           const gv = await C.listGoogleVersions(c.id).catch(() => []);
           const { summarizeGoogleProposal, describeGoogleChanges } = await import("./ads-google-proposal");
@@ -837,6 +870,7 @@ export async function adsContext(dest: ToolDest | null, toolChannel: ToolChannel
                 ". Respétalas en la siguiente versión.",
             );
         }
+        if (c.error) parts.push(`Error de Google: ${c.error}.`);
         if (c.status === "error" && c.google?.policy?.length)
           parts.push("Google rechazó piezas por política (campo policy de ads_proposal_get): reescribe SÓLO esas y manda la versión nueva; la persona le da «Reintentar».");
         if (c.status === "paused" || c.status === "active")

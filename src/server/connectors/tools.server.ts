@@ -268,7 +268,7 @@ export async function runTool(
   }
   // Las de Ghosty Ads: nombres reservados; sin la app (o fuera de @ads) no existen.
   if (toolName.startsWith("ads_")) {
-    const at = (await adsTools(sub, dest).catch(() => [])).find((t) => t.name === toolName);
+    const at = (await adsTools(sub, dest, lu).catch(() => [])).find((t) => t.name === toolName);
     if (!at) return { ok: false, error: `${toolName} sólo existe con Ghosty Ads instalada en este espacio, en turnos de @ads` };
     try {
       return { ok: true, result: await at.handler(sub, args ?? {}) };
