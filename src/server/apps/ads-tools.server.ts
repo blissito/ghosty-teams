@@ -13,6 +13,10 @@ import { isInstalled } from "./installed.server";
 import { ADS_HANDLE } from "./ads-campaigns.server";
 import { CTA_TYPES } from "./ads-proposal";
 import { LIMITED_USE_ADS_DENIED, convKeyOf, roomLimitedUse } from "../limited-use.server";
+import { GOOGLE_ADS_IN_TEAMS, GOOGLE_ADS_MOVED } from "./ads-google-switch";
+
+/** Por qué no salen datos de Google: apagado en Teams o sin Uso Limitado. */
+const GOOGLE_DENIED = GOOGLE_ADS_IN_TEAMS ? LIMITED_USE_ADS_DENIED : GOOGLE_ADS_MOVED;
 
 /** ¿Este turno es de @ads? Sin handle (p.ej. un cliente MCP) también se ofrecen. */
 const isAdsTurn = (dest: ToolDest | null) => !dest?.handle || dest.handle === ADS_HANDLE;
@@ -24,7 +28,11 @@ const isAdsTurn = (dest: ToolDest | null) => !dest?.handle || dest.handle === AD
 export async function adsTools(_sub: string, dest: ToolDest | null, lu = false): Promise<ConnectorTool[]> {
   if (!isAdsTurn(dest)) return [];
   if (!(await isInstalled("ads").catch(() => false))) return [];
-  return tools(dest, lu).map((t) => googleGuarded(t, dest, lu)).map(guarded);
+  const google = lu && GOOGLE_ADS_IN_TEAMS;
+  return tools(dest, google)
+    .filter((t) => GOOGLE_ADS_IN_TEAMS || !t.name.startsWith("ads_google_"))
+    .map((t) => googleGuarded(t, dest, google))
+    .map(guarded);
 }
 
 /** Entraron datos de Google Ads a esta conversación: lo que salga de ella se etiqueta. Si no se puede
@@ -40,7 +48,7 @@ function googleGuarded(t: ConnectorTool, dest: ToolDest | null, lu: boolean): Co
   return {
     ...t,
     handler: async (sub, args) => {
-      if (!lu) return { ok: false, error: LIMITED_USE_ADS_DENIED };
+      if (!lu) return { ok: false, error: GOOGLE_DENIED };
       await markGoogle(dest);
       return t.handler(sub, args);
     },
@@ -89,7 +97,7 @@ async function googleAllowed(dest: ToolDest | null): Promise<string | null> {
   return null;
 }
 
-const GOOGLE_LINK_HINT = "Google Ads no está conectado: el dueño lo conecta en Ghosty Ads (/ads).";
+const GOOGLE_LINK_HINT = GOOGLE_ADS_IN_TEAMS ? "Google Ads no está conectado: el dueño lo conecta en Ghosty Ads (/ads)." : GOOGLE_ADS_MOVED;
 
 /** Las tools que escriben o buscan en Google: room de la app + cuenta vinculada. */
 async function googleGate(dest: ToolDest | null): Promise<{ ok: false; error: string } | null> {
@@ -224,7 +232,7 @@ function tools(dest: ToolDest | null, lu: boolean): ConnectorTool[] {
           adAccount: st.adAccount,
           page: st.page,
           ...(st.error ? { error: st.error } : {}),
-          google: gLinked && !lu ? { linked: true, hint: LIMITED_USE_ADS_DENIED } : gLinked ? { linked: true, account: g.link!.name, customerId: g.link!.customerId, currency: g.link!.currency } : { linked: false, hint: GOOGLE_LINK_HINT },
+          google: gLinked && !lu ? { linked: true, hint: GOOGLE_DENIED } : gLinked ? { linked: true, account: g.link!.name, customerId: g.link!.customerId, currency: g.link!.currency } : { linked: false, hint: GOOGLE_LINK_HINT },
           campaignsInRoom: cs.length,
           ...(st.connected ? {} : { hint: "Meta no está conectado: el dueño lo conecta en Ajustes → Apps → Ghosty Ads." }),
         };
@@ -554,7 +562,7 @@ function tools(dest: ToolDest | null, lu: boolean): ConnectorTool[] {
         if ("error" in target) return { ok: false, error: target.error };
         const c = target.campaign;
         if (!c) return { ok: false, error: "este room no tiene campañas; propón una con ads_proposal_submit" };
-        if (c.platform === "google" && !lu) return { ok: false, error: LIMITED_USE_ADS_DENIED };
+        if (c.platform === "google" && !lu) return { ok: false, error: GOOGLE_DENIED };
         if (c.platform === "google" && c.google) {
           await markGoogle(dest);
           const gv = await C.listGoogleVersions(c.id);
@@ -630,7 +638,7 @@ function tools(dest: ToolDest | null, lu: boolean): ConnectorTool[] {
         if (n > 0 && !pick.length) return { ok: false, error: `no hay campaña #${n} en este room` };
         const live = pick.filter((c) => inMeta(c.status, c.platform));
         const googleOnes = pick.filter((c) => c.platform === "google" && c.googleCampaignId).map((c) => ({ id: c.id, googleCampaignId: c.googleCampaignId }));
-        const googleNote = googleOnes.length && !lu ? { googleNote: LIMITED_USE_ADS_DENIED } : googleOnes.length ? { google: googleOnes, googleNote: "Las de Google se miden con ads_google_insights y su googleCampaignId." } : {};
+        const googleNote = googleOnes.length && !lu ? { googleNote: GOOGLE_DENIED } : googleOnes.length ? { google: googleOnes, googleNote: "Las de Google se miden con ads_google_insights y su googleCampaignId." } : {};
         if (!live.length) return { items: [], note: "Ninguna campaña de este room existe todavía en Meta.", ...googleNote };
         const C = await import("./ads-campaigns.server");
         const { byId, error } = await C.funnels(live);
@@ -851,9 +859,9 @@ export async function adsContext(dest: ToolDest | null, toolChannel: ToolChannel
         `Campaña de ESTE hilo: #${c.id} «${c.title}» (${c.platform === "google" ? "Google Ads, Búsqueda" : "Meta"}), ${adsStatusLabel(c.status, c.platform).toLowerCase()}${c.error && c.platform !== "google" ? ` (error: ${c.error})` : ""}.`,
       );
       // La propuesta trae volúmenes y zonas de Google: sólo entra si todos los que leen la sala pueden.
-      const googleOk = c.platform === "google" && (await roomLimitedUse().catch(() => false));
+      const googleOk = GOOGLE_ADS_IN_TEAMS && c.platform === "google" && (await roomLimitedUse().catch(() => false));
       if (c.platform === "google" && !googleOk) {
-        parts.push(LIMITED_USE_ADS_DENIED);
+        parts.push(GOOGLE_DENIED);
       } else if (c.platform === "google") {
         await markGoogle(dest);
         if (c.status === "proposal" && c.google) {
@@ -903,7 +911,9 @@ export async function adsContext(dest: ToolDest | null, toolChannel: ToolChannel
     }
   }
   parts.push(
-    "Tus tools (ads_account_info, ads_proposal_get, ads_campaign_change_propose, ads_campaign_show, ads_pending_show, ads_review_status, ads_interest_search, ads_location_search, ads_delivery_estimate, ads_proposal_submit, ads_campaigns_list, ads_insights, ads_google_campaigns, ads_google_insights, ads_google_location_search, ads_google_keyword_ideas, ads_google_proposal_submit) ya están disponibles en este turno: LLÁMALAS; ninguna gasta." +
+    "Tus tools (ads_account_info, ads_proposal_get, ads_campaign_change_propose, ads_campaign_show, ads_pending_show, ads_review_status, ads_interest_search, ads_location_search, ads_delivery_estimate, ads_proposal_submit, ads_campaigns_list, ads_insights" +
+      (GOOGLE_ADS_IN_TEAMS ? ", ads_google_campaigns, ads_google_insights, ads_google_location_search, ads_google_keyword_ideas, ads_google_proposal_submit" : "") +
+      ") ya están disponibles en este turno: LLÁMALAS; ninguna gasta." +
       notaNombres(toolChannel) +
       "]",
   );

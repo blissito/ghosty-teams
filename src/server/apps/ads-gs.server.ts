@@ -6,6 +6,7 @@
 //
 // Nunca lanza: devuelve `{ ok: false, error }` con un error en español que se puede enseñar
 // tal cual (a la persona en la tarjeta, o al modelo en una tool).
+import { GOOGLE_ADS_IN_TEAMS, GOOGLE_ADS_MOVED } from "./ads-google-switch";
 import type { Proposal, Targeting } from "./ads-proposal";
 import type { GoogleProposal, GooglePolicyIssue } from "./ads-google-proposal";
 
@@ -151,6 +152,7 @@ export type GoogleAdsOp = keyof GoogleOps;
 const GOOGLE_TIMEOUT: Partial<Record<GoogleAdsOp, number>> = { create_paused: 120_000, set_status: 60_000, set_budget: 60_000, validate: 60_000 };
 
 export async function googleAds<K extends GoogleAdsOp>(op: K, args: GoogleOps[K][0] = {} as GoogleOps[K][0]): Promise<GoogleResult<GoogleOps[K][1]>> {
+  if (!GOOGLE_ADS_IN_TEAMS) return { ok: false, error: GOOGLE_ADS_MOVED };
   const t0 = Date.now();
   let r: GoogleResult<GoogleOps[K][1]>;
   try {
@@ -181,6 +183,7 @@ export async function googleAds<K extends GoogleAdsOp>(op: K, args: GoogleOps[K]
 
 /** Estado de Google Ads; sin vincular si gs no contesta (la UI no se rompe). */
 export async function googleStatus(): Promise<GoogleStatus & { error?: string }> {
+  if (!GOOGLE_ADS_IN_TEAMS) return { configured: false, serviceAccount: null, mcc: null, link: null };
   const r = await googleAds("status");
   if (!r.ok) return { configured: false, serviceAccount: null, mcc: null, link: null, error: r.error };
   return { configured: r.configured, serviceAccount: r.serviceAccount, mcc: r.mcc, link: r.link };

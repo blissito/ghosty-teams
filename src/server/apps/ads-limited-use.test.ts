@@ -10,6 +10,8 @@ const campaign = {
   id: 7, title: "Playeras", platform: "google", status: "proposal", channelId: 3, rootMsgId: 9, googleCampaignId: "555",
   error: "SECRET_ERROR", pending: null, imported: false, proposal: {}, google: { name: "SECRET_PROPOSAL", policy: null },
 };
+// La regla se prueba con Google Ads prendido; apagado va en ads-google-switch.test.ts.
+vi.mock("./ads-google-switch", () => ({ GOOGLE_ADS_IN_TEAMS: true, GOOGLE_ADS_MOVED: "" }));
 vi.mock("./installed.server", () => ({ isInstalled: async () => true, getAppConfig: async () => ({ roomId: 3 }) }));
 vi.mock("./ads-gs.server", () => ({
   metaStatus: async () => ({ connected: true }),

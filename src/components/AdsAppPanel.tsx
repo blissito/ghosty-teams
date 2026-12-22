@@ -9,6 +9,7 @@ import { useT } from "../i18n";
 import { adsConnectUrlFn, adsSelectFn, adsStatusFn, installAdsFn, setAdsAgentFn, uninstallAdsFn, type AdsAppStatus } from "../server/apps/ads";
 import { listChannelsFn } from "../server/chat";
 import ConfirmModal from "./ConfirmModal";
+import { GOOGLE_ADS_IN_TEAMS } from "../server/apps/ads-google-switch";
 import { tokenWarning } from "../server/apps/ads-proposal";
 
 type Room = { id: number; slug: string };
@@ -47,7 +48,7 @@ export function AdsAppPanel() {
           </div>
           <p className="mt-1 text-sm text-muted">
             {t("Campañas de Meta que llevan a Messenger. @ads las propone con vista previa y segmentación real; tú las creas, prendes y pausas desde su tarjeta. Mide el costo por lead calificado.")}{" "}
-            {t("También ve tus campañas de Google Ads.")}
+            {GOOGLE_ADS_IN_TEAMS && t("También ve tus campañas de Google Ads.")}
           </p>
         </div>
       </div>
