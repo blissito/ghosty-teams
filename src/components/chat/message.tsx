@@ -2677,6 +2677,11 @@ export function turnoSeMurio(body: string | null | undefined): boolean {
 // Configure» del hilo de Boris). Se pide UNA vez por pestaña: el modelo vive en Studio y
 // cambia poco; el server ya lo cachea 5 min.
 let agentMetaPromise: Promise<AgentMeta[]> | null = null;
+/** Tras pausar o quitar un agente, el siguiente perfil lo vuelve a pedir. */
+export function clearAgentMeta() {
+  agentMetaPromise = null;
+}
+
 export function useAgentMeta(handle: string): AgentMeta | null {
   const [meta, setMeta] = useState<AgentMeta | null>(null);
   useEffect(() => {

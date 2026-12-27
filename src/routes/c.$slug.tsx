@@ -108,6 +108,7 @@ import { startCallFn, joinCallFn, getActiveCallFn } from "../server/quick-calls"
 import { openCall as openCallGlobal, leaveCall, refreshCallMutes, useMyCallKey, type CallTarget } from "../lib/call-store";
 // Descriptor para unirse a una call desde una tarjeta del timeline.
 import { listAgentsFn } from "../server/agents";
+import { guestAgentFn } from "../server/agent-meta";
 import { unreadCountsFn, markReadFn, lastReadFn } from "../server/reads";
 import {
   unreadAnnouncementsFn,
@@ -258,6 +259,7 @@ import {
   fmtDur,
   LatestPlanCtx,
   latestPlanId,
+  clearAgentMeta,
   useAgentMeta,
 } from "../components/chat/message";
 import { AgentBot, type AgentBotStatus } from "../components/AgentBot";
@@ -4991,14 +4993,30 @@ function ProfileDrawer({
   const roleFlame = target.isAgent && handle ? parseFactoryAvatar(avatar) : null;
   const canRecolor = isOwner && !!roleFlame && roleFlame.role === handle;
   // Robot del agente en vivo: trabaja si tiene un turno corriendo, duerme si sólo está en fila.
-  // Ghosty de casa y los roles de la fábrica conservan su cara (flamita, logo).
-  const agentCard = target.isAgent && !!handle && !isGhosty;
+  // Ghosty y los roles de la fábrica conservan su cara (logo, flamita).
+  const agentCard = target.isAgent && !!handle;
   // El robot es de la fábrica: sólo los roles lo llevan en el perfil.
   const showBot = agentCard && !!roleFlame;
   const agentMeta = useAgentMeta(agentCard ? handle! : "");
   // Por handle: @plan y @check pueden ser el mismo agente, y por nombre los dos salían «trabajando».
   const myTurns = liveTurns.filter((x) => (x.handle ? x.handle === handle : x.agent === name));
   const botStatus: AgentBotStatus = myTurns.some((x) => x.state === "running") ? "running" : myTurns.some((x) => x.state === "queued") ? "queued" : "idle";
+  const [guestStep, setGuestStep] = useState<"idle" | "confirm" | "busy">("idle");
+  const [guestError, setGuestError] = useState("");
+  async function guestOp(op: "pause" | "remove") {
+    if (!handle) return;
+    setGuestStep("busy");
+    setGuestError("");
+    try {
+      await guestAgentFn({ data: { handle, op } });
+      clearAgentMeta();
+      bumpMentions();
+      onClose();
+    } catch (e) {
+      setGuestError(e instanceof Error ? e.message : String(e));
+      setGuestStep("idle");
+    }
+  }
   const [colorBusy, setColorBusy] = useState(false);
   const [colorError, setColorError] = useState("");
   async function pickRoleColor(color: string) {
@@ -5189,6 +5207,12 @@ function ProfileDrawer({
                   {myTurns.length > 1 ? ` · ${myTurns.length}` : ""}
                 </dd>
               </div>
+              {agentMeta?.owner ? (
+                <div className="flex justify-between gap-3 px-3 py-1.5">
+                  <dt className="text-muted">{t("Dueño")}</dt>
+                  <dd className="truncate text-ink">{agentMeta.owner}</dd>
+                </div>
+              ) : null}
               {agentMeta?.model ? (
                 <div className="flex justify-between gap-3 px-3 py-1.5">
                   <dt className="text-muted">{t("Modelo")}</dt>
@@ -5216,7 +5240,34 @@ function ProfileDrawer({
               >
                 <MessageSquare size={15} /> {t("Mensaje directo")}
               </button>
-              {isOwner && (
+              {agentMeta?.guest && agentMeta.configUrl && (
+                <a href={agentMeta.configUrl} target="_blank" rel="noreferrer" className="flex w-full items-center justify-center gap-2 rounded-lg border border-border px-4 py-2 text-sm font-medium text-muted transition hover:border-brand hover:text-ink">
+                  <Settings size={15} /> {t("Configurar agente")}
+                </a>
+              )}
+              {agentMeta?.canManage && (
+                <div className="rounded-lg border border-border p-3 text-center text-xs text-muted">
+                  {guestStep === "confirm" ? (
+                    <>
+                      <p className="mb-2">{t("¿Quitar a @{handle} de este espacio? Su dueño lo conserva y puede volver a conectarlo.", { handle: handle! })}</p>
+                      <div className="flex justify-center gap-2">
+                        <button onClick={() => void guestOp("remove")} className="rounded-lg bg-red-600 px-3 py-1.5 font-semibold text-white">{t("Sí, quitar")}</button>
+                        <button onClick={() => setGuestStep("idle")} className="rounded-lg border border-border px-3 py-1.5">{t("Cancelar")}</button>
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <p className="mb-2">{t("Lo configura y lo paga su dueño.")}</p>
+                      <div className="flex justify-center gap-2">
+                        <button onClick={() => void guestOp("pause")} disabled={guestStep === "busy"} className="rounded-lg border border-border px-3 py-1.5 font-medium text-ink transition hover:border-brand disabled:opacity-50">{t("Pausar")}</button>
+                        {!isGhosty && <button onClick={() => setGuestStep("confirm")} disabled={guestStep === "busy"} className="rounded-lg border border-border px-3 py-1.5 font-medium transition hover:text-red-400 disabled:opacity-50">{t("Quitar")}</button>}
+                      </div>
+                    </>
+                  )}
+                  {guestError ? <p className="mt-2 text-red-500">{guestError}</p> : null}
+                </div>
+              )}
+              {isOwner && !agentMeta?.guest && (
                 <button onClick={onConfigure} className="flex w-full items-center justify-center gap-2 rounded-lg border border-border px-4 py-2 text-sm font-medium text-muted transition hover:border-brand hover:text-ink">
                   <Settings size={15} /> {t("Configurar agente")}
                 </button>

@@ -2931,12 +2931,14 @@ export async function resetAgentSession(agent: ResolvedAgent, groupId: string): 
 //
 // Cacheado: el padrón de agentes cambia cuando alguien activa uno, no cada turno.
 const ENGINES_TTL_MS = 5 * 60_000;
-let enginesCache: { at: number; byId: Map<string, string>; modelById: Map<string, string> } | null = null;
+type AgentOwner = { id: string; name: string | null };
+let enginesCache: { at: number; byId: Map<string, string>; modelById: Map<string, string>; ownerById: Map<string, AgentOwner> } | null = null;
 
 async function agentEngines(): Promise<Map<string, string>> {
   if (enginesCache && Date.now() - enginesCache.at < ENGINES_TTL_MS) return enginesCache.byId;
   const byId = new Map<string, string>();
   const modelById = new Map<string, string>();
+  const ownerById = new Map<string, AgentOwner>();
   try {
     const { nativeRuntimeBase } = await import("./server/ghosty-runtime.server");
     const base = await nativeRuntimeBase();
@@ -2945,24 +2947,26 @@ async function agentEngines(): Promise<Map<string, string>> {
       for (const p of await listNativeFleetAgents(base, "")) {
         if (p.engine) byId.set(p.id, p.engine);
         if (p.model) modelById.set(p.id, p.model);
+        if (p.owner) ownerById.set(p.id, p.owner);
       }
     }
   } catch {
     // Sin lista no hay hermano mayor: se cae a ofrecer el escalón, que siempre existe.
   }
-  enginesCache = { at: Date.now(), byId, modelById };
+  enginesCache = { at: Date.now(), byId, modelById, ownerById };
   return byId;
 }
 
 /** Motor y modelo de un agente de Studio, para el pie «agente · modelo · Configurar».
  *  Mismo mapa cacheado (5 min) que `engineOfAgent`: pintar el pie no le pega a Studio. */
-export async function agentModelInfo(a: ResolvedAgent): Promise<{ engine: string | null; model: string | null; fleetId: string | null }> {
-  if (a.backend.kind !== "fleet") return { engine: null, model: null, fleetId: null };
+export async function agentModelInfo(a: ResolvedAgent): Promise<{ engine: string | null; model: string | null; fleetId: string | null; owner: AgentOwner | null }> {
+  if (a.backend.kind !== "fleet") return { engine: null, model: null, fleetId: null, owner: null };
   await agentEngines();
   return {
     engine: enginesCache?.byId.get(a.backend.id) ?? null,
     model: enginesCache?.modelById.get(a.backend.id) ?? null,
     fleetId: a.backend.id,
+    owner: enginesCache?.ownerById.get(a.backend.id) ?? null,
   };
 }
 

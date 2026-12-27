@@ -38,6 +38,9 @@ export type FleetPool = {
   /** Uso Limitado (Studio, `limitedUseOk`): sus hilos pueden recibir datos de las API de Google.
    *  Ausente (Studio viejo) = no. Ver `limited-use.server.ts`. */
   limitedUse?: boolean;
+  /** De quién es el agente en Studio: puede ser un miembro y no el dueño del espacio. Paga él y
+   *  sólo él lo configura. Ausente = Studio viejo. */
+  owner?: { id: string; name: string | null };
 };
 
 /** Lista los FleetAgent del owner en Studio. GET firma HMAC sobre body vacío. */
